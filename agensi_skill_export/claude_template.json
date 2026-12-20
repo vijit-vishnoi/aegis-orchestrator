@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "aegis-sre": {
+      "command": "python",
+      "args": [
+        "/ABSOLUTE/PATH/TO/aegis-orchestrator/src/tools/mcp_server.py"
+      ],
+      "env": {
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}

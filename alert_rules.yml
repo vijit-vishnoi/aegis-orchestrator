@@ -2,8 +2,10 @@ groups:
   - name: aegis_alerts
     rules:
       - alert: HighCPUUsage
-        expr: rate(process_cpu_seconds_total[1m]) > 0.1
+        expr: rate(process_cpu_seconds_total{job="target_app"}[1m]) > 0.1
+        for: 30s
         labels:
           severity: critical
+          container: target_app
         annotations:
           summary: "High CPU usage detected on target_app"

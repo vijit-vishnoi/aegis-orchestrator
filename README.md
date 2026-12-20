@@ -2,87 +2,134 @@
 
 **Event-Driven, Human-in-the-Loop Infrastructure Auto-Remediation Pipeline**
 
-Aegis Orchestrator is a production-grade infrastructure healing system. It autonomously monitors container health, evaluates anomalies using directed graph workflows, requests asynchronous human approval via Slack, and safely executes host-level remediation commands. 
-
-Built to handle decoupled, highly concurrent event processing, Aegis leverages a shared PostgreSQL state store to bridge the gap between asynchronous alert ingestion and interactive human-in-the-loop (HITL) execution.
+Aegis Orchestrator monitors containerized services via Prometheus and Alertmanager, diagnoses incidents using a cyclic tool-calling LangGraph agent powered by Gemini, requests human approval in Slack, and executes validated container restarts via Docker with post-restart health verification.
 
 ---
 
-## 🏗️ System Architecture
+## System Architecture
 
-The pipeline consists of strictly decoupled services communicating via webhooks, shared database checkpoints, and the Model Context Protocol (MCP).
-
-1. **Detection (Prometheus & Alertmanager):** Scrapes host metrics continuously. Upon breaching a threshold (e.g., CPU > 10%), Alertmanager fires a payload to the orchestrator.
-2. **Ingestion (FastAPI):** A high-performance webhook server catches the alert and triggers the remediation workflow in an isolated background thread to prevent blocking the ASGI event loop.
-3. **Orchestration (LangGraph):** The alert routes through a directed acyclic graph (DAG) that analyzes the incident, proposes a remediation step, and safely **pauses** execution, persisting its exact state to PostgreSQL.
-4. **Human-in-the-Loop (Slack Bolt):** An interactive Slack message is dispatched to the engineering team with `Approve` and `Reject` actions.
-5. **Resumption & Remediation (MCP):** A separate Slack listener process catches the user's decision, reads the paused thread from PostgreSQL, and resumes the graph. If approved, it leverages an MCP client to securely execute a `docker restart` on the affected container.
-
----
-
-## 🛠️ Tech Stack
-
-*   **API & Webhooks:** FastAPI, Uvicorn
-*   **Workflow Engine:** LangGraph, LangChain
-*   **State Persistence:** PostgreSQL (`PostgresSaver`)
-*   **Monitoring & Alerting:** Prometheus, Alertmanager
-*   **Human-in-the-Loop:** Slack Bolt Framework (Socket Mode)
-*   **Host Execution:** Model Context Protocol (MCP) Client/Server
-*   **Containerization:** Docker, Docker Compose
-
----
-
-## 🚀 Key Engineering Highlights
-
-### Decoupled State Management
-A standard challenge in event-driven automation is handling the gap between when a webhook arrives and when a human actually clicks "Approve" hours later. 
-Aegis solves this by decoupling the **Ingestion Server** (`webhook_server.py`) and the **Interaction Worker** (`slack_app.py`). Both processes share a unified **PostgreSQL checkpointer**. The webhook server creates the incident thread and suspends it to the DB; the Slack worker later hydrates that exact thread from the DB and finishes the execution.
-
-### Event Loop Synchronization
-To ensure maximum cross-platform compatibility (specifically bypassing the notorious Windows `ProactorEventLoop` vs. `psycopg` async conflict), the orchestrator utilizes synchronous DB connections routed through asynchronous `asyncio.to_thread` wrappers. This guarantees thread-safe, non-blocking FastAPI performance without sacrificing robust database connection pooling.
-
-### Graceful Degradation & Rejection
-The workflow fully supports negative paths. If an engineer rejects a remediation proposal via Slack, the system catches the unhandled action, acknowledges the rejection, strips the UI buttons to prevent double-clicks, and resumes the graph with an abort signal—bypassing the MCP execution node entirely.
+```text
+Prometheus -> Alertmanager -> FastAPI Webhook (/webhook)
+                                 |
+                                 v  (dedup + cooldown + semaphore)
+                       Postgres incidents table + LangGraph checkpointer
+                                 |
+                                 v
+                  Cyclic Diagnostic Supervisor (Gemini)
+                    |  ^
+                    v  |  (bounded <= 4 tool rounds)
+                  Diagnostic Tools: fetch_container_logs, get_container_stats
+                    |
+                    v  (Pydantic DiagnosticDecision: restart_container | no_action)
+                  Slack Dispatch (escaped mrkdwn, <3000 char cap)
+                    |
+                    +--> no_action: info-only message -> RESOLVED
+                    +--> restart_container: Approve/Reject buttons -> interrupt()
+                                                |
+Slack Socket Mode Listener (slack_app.py) <-----+
+  - Optional ALLOWED_APPROVERS check
+  - Atomic Postgres claim (prevents double-click/retry races)
+  - Expiry reaper (APPROVAL_TIMEOUT_SECONDS)
+  - Resumes graph -> docker restart -- <container> -> 2s wait -> post-restart stats
+  - Updates Slack message with SUCCEEDED / FAILED outcome & approver
+```
 
 ---
 
-## ⚙️ Local Setup & Testing
+## Key Safeguards & Features
+
+* **Prompt-Injection Containment:** `target_container` is locked to the validated webhook payload and allowlist (`ALLOWED_CONTAINERS`). Alert text and tool outputs are treated strictly as untrusted data inside `<untrusted_alert>` delimiters.
+* **Structured AI Decisions:** Uses `with_structured_output(DiagnosticDecision)` (`restart_container` | `no_action`) instead of fragile string parsing; container restarts execute only when `action == "restart_container"`.
+* **MCP Input Validation:** Container names are validated against `^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$` and `ALLOWED_CONTAINERS`, positional args follow `--`, `tail` (`1..200`) and `duration_mins` (`1..60`) are clamped, both `stdout` and `stderr` are combined with UTF-8 `errors="replace"`, log output is capped at 16 KiB, and subprocesses receive a minimal secret-free environment.
+* **Alert Deduplication, Cooldown & Auto-Resolve:** Backed by a Postgres `incidents` table keyed by Alertmanager `fingerprint` (fallback: SHA-256 of `alertname:container_name`), with per-container restart cooldown (`REMEDIATION_COOLDOWN_SECONDS`), `status == "resolved"` handling that disables Slack buttons, and bounded concurrency (`MAX_CONCURRENT_ALERTS`).
+* **Atomic Human-in-the-Loop Approval:** Double-click/retry races are prevented with an atomic `UPDATE ... WHERE status = 'PENDING_APPROVAL'` claim. If Slack dispatch fails, the workflow aborts cleanly instead of hanging at `interrupt()`. Stale approvals expire automatically via a background reaper.
+* **Observability:** Structured key-value logging with `thread_id` and `fingerprint` contextvars, computed MTTD (alert received -> Slack dispatched) and MTTR (alert received -> remediation verified), plus `/healthz` and `/readyz` endpoints.
+
+---
+
+## Local Setup
 
 ### 1. Prerequisites
 * Docker & Docker Compose
 * Python 3.10+
-* A Slack Workspace with an installed App (requires `xoxb-` Bot Token and `xapp-` App Token)
-* PostgreSQL running locally or in Docker
+* A Slack App with Socket Mode enabled (`SLACK_BOT_TOKEN` `xoxb-...`, `SLACK_APP_TOKEN` `xapp-...`)
+* A Gemini API key (`GOOGLE_API_KEY`)
 
-### 2. Environment Variables
-Create a `.env` file in the root directory:
-```env
-SLACK_BOT_TOKEN=xoxb-your-bot-token
-SLACK_APP_TOKEN=xapp-your-app-token
-SLACK_CHANNEL_ID=your-channel-id
-POSTGRES_URI=postgresql://postgres:postgres@localhost:5432/aegis
+### 2. Install Dependencies
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-### 3. Start the Infrastructure
-Boot up the target application, Prometheus, and Alertmanager:
+For running tests:
+```bash
+pip install -r requirements-dev.txt
+```
+
+### 3. Configure Environment Variables
+Copy `.env.example` to `.env` and fill in your credentials:
+```bash
+cp .env.example .env
+```
+
+Core variables:
+* `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `SLACK_CHANNEL_ID` — Slack Bot/App tokens and target channel ID.
+* `DB_URI` — PostgreSQL URI (default Compose match: `postgresql://postgres:postgrespassword@127.0.0.1:5432/aegis`).
+* `GOOGLE_API_KEY` — Gemini API key used by the diagnostic supervisor (falls back to direct tool inspection if unset).
+* `LLM_MODEL` — Optional model override (default: `gemini-3.5-flash-lite`).
+* `PROMETHEUS_URL` — Prometheus base URL (default: `http://127.0.0.1:9090`).
+* `ALLOWED_CONTAINERS` — Comma-separated container allowlist (default: `target_app`).
+* `WEBHOOK_AUTH_TOKEN` — Optional shared secret / Bearer token required on `POST /webhook` (warns and allows if unset for local dev).
+* `ALLOWED_APPROVERS` — Optional comma-separated Slack user IDs allowed to click Approve/Reject (warns and allows any channel user if unset).
+* `APPROVAL_TIMEOUT_SECONDS` — Pending approval expiry window (default: `900`).
+* `REMEDIATION_COOLDOWN_SECONDS` — Per-container cooldown after a restart (default: `120`).
+
+### 4. Start Infrastructure
 ```bash
 docker compose up -d
 ```
 
-### 4. Run the Orchestrator Services
-In Terminal 1, start the webhook ingestion server:
+Services started on `127.0.0.1`:
+* `postgres` (`5432`) with persistent volume `postgres_data`
+* `prometheus` (`9090`)
+* `alertmanager` (`9093`)
+* `target_app` (`8000`)
+
+### 5. Run the Orchestrator Processes
+Terminal 1 (webhook ingestion server):
 ```bash
 python src/webhook_server.py
 ```
 
-In Terminal 2, start the Slack interaction listener:
+Terminal 2 (Slack Socket Mode listener & expiry reaper):
 ```bash
 python src/slack_app.py
 ```
 
-### 5. Trigger an Incident
-Simulate a critical CPU spike on the target container using the built-in chaos endpoint:
+Verify health:
 ```bash
-curl http://localhost:8000/chaos/cpu
+curl http://127.0.0.1:8080/healthz
+curl http://127.0.0.1:8080/readyz
 ```
-Within 5 to 10 seconds, Prometheus will detect the spike, Alertmanager will fire the webhook, and an approval request will appear in your Slack channel. Click Approve to watch the orchestrator autonomously restart the target container via Docker MCP.
+
+### 6. Trigger a Test Incident
+```bash
+curl http://127.0.0.1:8000/chaos/cpu
+```
+After the alert persists for 30s (`alert_rules.yml`), Alertmanager fires to `/webhook`, the supervisor investigates logs and live stats, and Slack displays the concise AI diagnosis with `Approve` / `Reject` buttons. Approving runs `docker restart -- target_app`, waits briefly, checks `get_container_stats`, and updates Slack with the final status and health snapshot.
+
+---
+
+## Running Tests
+
+Run the fast, fully mocked unit test suite:
+```bash
+pytest
+```
+
+Run live integration tests (requires running Docker daemon and configured services):
+```bash
+pytest -m integration
+```

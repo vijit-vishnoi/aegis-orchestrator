@@ -1,14 +1,12 @@
 langgraph>=0.2.0
-langgraph-checkpoint-sqlite
 langgraph-checkpoint-postgres
 psycopg_pool
 psycopg[binary]
 langchain-core
-langchain-ollama
 langchain-google-genai
 fastmcp
+mcp
 slack_bolt
-qdrant-client
 pydantic
 python-dotenv
 fastapi
